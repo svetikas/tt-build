@@ -1,17 +1,19 @@
 import argparse
 import enum
+import json
+import logging
 import os
 import re
 import shutil
 import sys
-import json
-import logging
 import tempfile
 import zipfile
-
 from dataclasses import dataclass, field
 from io import BufferedReader
 from typing import Any
+
+from tt_build.config import CONFIG_FILENAME, ConfigError, find_config_file, load_config_file, write_template
+from tt_build.ignore import IgnoreMatcher
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s]: %(message)s")
 logger = logging.getLogger("tt-build")
@@ -23,8 +25,6 @@ class OutputFormat(enum.Enum):
 SUPPORTED_OUTPUT_FORMATS = [format.value for format in OutputFormat]
 TEMP_BUILD_DIR = "temp_build"
 
-IGNORED_EXTENSIONS = [".py", ".md", ".sh", ".pdn", ".xcf"]
-
 @dataclass
 class Config:
     input_directory: str
@@ -33,13 +33,17 @@ class Config:
     # These are files and directories that start with . or _
     # See https://pca.svetikas.lt/docs/reference/technical/loading-order/#ignored_files_and_directories
     exclude_ignored_items: bool = True
-    ignored_extensions: list[str] = field(default_factory=lambda: IGNORED_EXTENSIONS)
-    ignored_directories: list[str] = field(default_factory=lambda: ["Redundancy"])
+    # gitignore-style patterns from tt-build.jsonc, matched against paths relative to the input directory.
+    ignore_patterns: list[str] = field(default_factory=list)
+    # If False, "strict lua" attributes are removed from JSON files
     strict_lua: bool = False
+    # If True, "mute lua": true is added to every JSON object that defines scripts
     mute_lua: bool = True
+    # Absolute paths that must never be packed (e.g. the tt-build.jsonc file itself)
+    skipped_paths: list[str] = field(default_factory=list)
 
 def optimize_json(config: Config, f: BufferedReader) -> str:
-    """Returns a string of cleaned JSON of a file."""
+    """Return a string of cleaned JSON of a file."""
     new_lines: list[str] = []
     for raw_bytes in f.readlines():
         try:
@@ -109,13 +113,13 @@ def optimize_json(config: Config, f: BufferedReader) -> str:
                 "Please replace it with \"require privileges\": true."
             )
 
-        # Remove strict lua
-        if  "strict lua" in obj_keys:
+        # Remove strict lua unless the config says to keep it
+        if not config.strict_lua and "strict lua" in obj_keys:
             del arr_obj["strict lua"]
             logger.info(f"{plugin_id}: removed strict lua attribute")
 
-        # If any scripts objects are deteced, force add mute lua
-        if "script" in obj_keys or "scripts" in obj_keys:
+        # If any scripts objects are detected, add mute lua (if enabled)
+        if config.mute_lua and ("script" in obj_keys or "scripts" in obj_keys):
             arr_obj["mute lua"] = True
             logger.info(f"{plugin_id}: muted Lua")
 
@@ -135,29 +139,41 @@ def create_archive(
     files_to_include: list[tuple[str, str]] = []
     files_to_remove_from_archive: list[str] = []
 
+    ignore_matcher = IgnoreMatcher(config.ignore_patterns)
+
     # Go over each file, optimize it and put it in a zip
-    for dirname, _, files in os.walk(config.input_directory):
+    for dirname, dirnames, files in os.walk(config.input_directory):
+        # Never descend into the output directory, otherwise previous archives would be packed
+        dirnames[:] = [d for d in dirnames if os.path.abspath(os.path.join(dirname, d)) != config.output_directory]
+        # Prune ignored directories so they are not walked at all
+        dirnames[:] = [
+            d for d in dirnames
+            if not ignore_matcher.is_ignored(
+                os.path.relpath(os.path.join(dirname, d), config.input_directory).replace(os.sep, "/"),
+                is_dir=True,
+            )
+        ]
         for filename in files:
             # Get absolute path of the file
             src_abs_file_path = os.path.join(dirname, filename)
+
+            # Never pack the build configuration itself
+            if os.path.abspath(src_abs_file_path) in config.skipped_paths:
+                logger.info(f"Ignoring build configuration file: {src_abs_file_path}")
+                continue
             # Get relative path of the file to the input directory, so we can preserve the folder structure in the archive
             src_rel_file_path = os.path.relpath(os.path.join(dirname, filename), config.input_directory)
             # Path where the processed file will be stored temporarily before being added to the archive
             temp_file_path = os.path.join(tmp_build_directory, src_rel_file_path)
 
-            # Ignore files with certain extensions
-            if any(filename.endswith(ext) for ext in config.ignored_extensions):
-                logger.info(f"Ignoring file with extension: {src_abs_file_path}")
+            # Ignore files matching the gitignore-style patterns
+            if ignore_matcher.is_ignored(src_rel_file_path.replace(os.sep, "/")):
+                logger.info(f"Ignoring file matching an ignore pattern: {src_abs_file_path}")
                 continue
 
             # Ignore files and directories starting with . or _ if the config option is enabled
             if config.exclude_ignored_items and (filename.startswith(".") or filename.startswith("_") or any(part.startswith(".") or part.startswith("_") for part in src_rel_file_path.split(os.sep))):
                 logger.info(f"Ignoring file or directory starting with . or _: {src_abs_file_path}")
-                continue
-
-            # Ignore files in ignored directories
-            if any(ignored_dir in src_rel_file_path.split(os.sep) for ignored_dir in config.ignored_directories):
-                logger.info(f"Ignoring file in ignored directory: {src_abs_file_path}")
                 continue
 
             # Create all missing directories of the relative path in temp build directory
@@ -213,32 +229,35 @@ def create_archive(
 
 
 
-def main():
-    parser = argparse.ArgumentParser(description="A tool to produce optimized plugin archives for TheoTown.")
+def _add_input_argument(parser: argparse.ArgumentParser) -> None:
     _ = parser.add_argument(
         "--input-directory", "-i", type=str,
         default=".",
         help="The directory of the plugin to be processed. Must contain a plugin.manifest file. Default is the current directory.",
     )
-    _ = parser.add_argument(
-        "--output-directory", "-o", type=str,
-        default="output",
-        help="The directory where the optimized plugin archive will be saved. Default is 'output'.",
-    )
-    _ = parser.add_argument(
-        "--output-format", "-f", type=str,
-        default=OutputFormat.STORE.value,
-        help="The format of the output archive. Supported formats are: " + ", ".join(SUPPORTED_OUTPUT_FORMATS) + ". Default is 'store'.",
-    )
 
-    # Convert args to a config for type hinting
-    args = parser.parse_args()
+
+def cmd_init(args: argparse.Namespace) -> None:
+    """Write the default tt-build.jsonc into the plugin directory."""
+    plugin_dir = os.path.abspath(args.input_directory)
+    if not os.path.isdir(plugin_dir):
+        logger.error(f"Directory {plugin_dir} does not exist.")
+        sys.exit(1)
+    try:
+        path = write_template(plugin_dir, force=args.force)
+    except ConfigError as e:
+        logger.error(str(e))
+        sys.exit(1)
+    logger.info(f"Created {path}")
+
+
+def cmd_build(args: argparse.Namespace) -> None:
     try:
         output_format = OutputFormat(args.output_format)
     except ValueError:
         logger.error(f"Unsupported output format: {args.output_format}. Supported formats are: " + ", ".join(SUPPORTED_OUTPUT_FORMATS))
         sys.exit(1)
-    
+
     # Get plugin directory and check if it exists
     plugin_dir: str = os.path.abspath(args.input_directory)
     if not os.path.exists(plugin_dir):
@@ -250,7 +269,7 @@ def main():
     if not os.path.exists(manifest_path):
         logger.error(f"Manifest file {manifest_path} does not exist.")
         sys.exit(1)
-    
+
     # Read manifest and check if it's a valid JSON object
     with open(manifest_path, "r") as f:
         manifest = json.load(f)
@@ -258,16 +277,43 @@ def main():
             logger.error(f"Manifest file {manifest_path} should be a JSON object.")
             sys.exit(1)
 
+    # Locate the build configuration
+    config_path: str | None
+    if args.config:
+        config_path = os.path.abspath(args.config)
+        if not os.path.isfile(config_path):
+            logger.error(f"Config file {config_path} does not exist.")
+            sys.exit(1)
+    else:
+        config_path = find_config_file(plugin_dir)
+
+    ignore_patterns: list[str] = []
+    if config_path:
+        try:
+            ignore_patterns = load_config_file(config_path).ignore
+        except ConfigError as e:
+            logger.error(str(e))
+            sys.exit(1)
+        logger.info(f"Loaded build configuration: {config_path}")
+    else:
+        logger.warning(f"No {CONFIG_FILENAME} found, nothing will be ignored. Run `tt-build init` to create one with recommended defaults.")
+
     # Create output directory if it doesn't exist
     output_dir: str = os.path.abspath(args.output_directory)
     if not os.path.exists(output_dir):
         os.makedirs(output_dir)
-    
+
     config = Config(
         input_directory=plugin_dir,
         output_directory=output_dir,
         output_format=output_format,
+        ignore_patterns=ignore_patterns,
     )
+    # The config file sits in the plugin directory and must not end up in the archive
+    config.skipped_paths.append(os.path.join(plugin_dir, CONFIG_FILENAME))
+    if config_path:
+        config.skipped_paths.append(config_path)
+
     logger.info(f"Processing plugin: {manifest['title']} (version {manifest['version']})")
     archive_path = create_archive(config, manifest)
     logger.info(f"Archive created at: {archive_path}")
@@ -278,6 +324,46 @@ def main():
     logger.info("Plugin Thumbnail Path: %s", manifest["thumbnail"] if "thumbnail" in manifest else "No thumbnail")
     if "min version" in manifest:
         logger.info("Plugin Minimum TheoTown Version: %s", manifest["min version"])
+
+
+def main(argv: list[str] | None = None):
+    parser = argparse.ArgumentParser(
+        description="A tool to produce optimized plugin archives for TheoTown.",
+        epilog="Running tt-build without a command is the same as `tt-build build`.",
+    )
+    subparsers = parser.add_subparsers(dest="command", metavar="{build,init}")
+
+    build_parser = subparsers.add_parser("build", help="Build an optimized plugin archive (default command).")
+    _add_input_argument(build_parser)
+    _ = build_parser.add_argument(
+        "--config", "-c", type=str,
+        default=None,
+        help=f"Path to a build configuration file. Default is {CONFIG_FILENAME} in the plugin directory, if it exists.",
+    )
+    _ = build_parser.add_argument(
+        "--output-directory", "-o", type=str,
+        default="output",
+        help="The directory where the optimized plugin archive will be saved. Default is 'output'.",
+    )
+    _ = build_parser.add_argument(
+        "--output-format", "-f", type=str,
+        default=OutputFormat.STORE.value,
+        help="The format of the output archive. Supported formats are: " + ", ".join(SUPPORTED_OUTPUT_FORMATS) + ". Default is 'store'.",
+    )
+    build_parser.set_defaults(func=cmd_build)
+
+    init_parser = subparsers.add_parser("init", help=f"Create a {CONFIG_FILENAME} with recommended defaults in the plugin directory.")
+    _add_input_argument(init_parser)
+    _ = init_parser.add_argument("--force", action="store_true", help=f"Overwrite an existing {CONFIG_FILENAME}.")
+    init_parser.set_defaults(func=cmd_init)
+
+    # Keep `tt-build -i ... -o ...` working
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if not raw_args or raw_args[0] not in ("build", "init", "-h", "--help"):
+        raw_args.insert(0, "build")
+
+    args = parser.parse_args(raw_args)
+    args.func(args)
 
 if __name__ == "__main__":
     main()

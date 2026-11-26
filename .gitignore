@@ -9,3 +9,7 @@
 !tt_build/
 !tt_build/__init__.py
 !tt_build/cli.py
+!tt_build/config.py
+!tt_build/ignore.py
+!tt_build/templates/
+!tt_build/templates/tt-build.jsonc

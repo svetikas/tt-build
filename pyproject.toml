@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "A tool to produce optimized plugin archives for TheoTown"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["pydantic>=2.0"]
 
 [build-system]
 requires = ["setuptools>=61.0", "wheel"]
@@ -12,3 +12,6 @@ build-backend = "setuptools.build_meta"
 
 [project.scripts]
 tt-build = "tt_build.cli:main"
+
+[tool.setuptools.package-data]
+tt_build = ["templates/*.jsonc"]

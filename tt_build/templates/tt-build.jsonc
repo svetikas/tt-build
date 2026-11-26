@@ -1,0 +1,19 @@
+// tt-build configuration for this plugin. Created by `tt-build init`.
+//
+{
+   // gitignore-style patterns, matched against paths relative to this file.
+   //   *.psd          matches at any depth
+   //   Sources/       a trailing slash matches directories only
+   //   /notes.txt     a leading slash anchors the pattern to this directory
+   //   docs/**        everything inside docs
+   //   !README.md     re-includes a path excluded by an earlier pattern
+   "ignore": [
+      // Source and helper files that are not part of the plugin
+      "*.py",
+      "*.md",
+      "*.sh",
+      // Image editor project files
+      "*.pdn",
+      "*.xcf"
+   ]
+}
